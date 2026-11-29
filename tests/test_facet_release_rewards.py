@@ -42,6 +42,7 @@ load_classes("projects/facet/facet_commands/rewards.py", {
     "root_lateral_velocity_l2", "facet_force_velocity_tracking",
     "facet_foot_lateral_corridor", "facet_stand_mean_velocity",
     "facet_knee_extension_margin", "facet_stand_support_center", "facet_stand_leg_balance",
+    "facet_waist_yaw_stability",
 }, SCOPE)
 load_classes("active_adaptation/envs/mdp/rewards/gait.py", {"feet_lateral_separation"}, SCOPE)
 
@@ -75,7 +76,7 @@ KNEE_JOINTS = ["left_knee_joint", "right_knee_joint"]
 HIP_JOINTS = ["left_hip_pitch_joint", "right_hip_pitch_joint"]
 
 
-def make_env(n=1):
+def make_env(n=1, waist=False):
     body_names = FOOT_NAMES + KNEE_NAMES
     data = SimpleNamespace(
         root_com_lin_vel_w=torch.zeros(n, 3), root_com_lin_vel_b=torch.zeros(n, 3),
@@ -87,15 +88,22 @@ def make_env(n=1):
         default_joint_pos=torch.tensor([.3, .3, -.1, -.1]).expand(n, -1).clone(),
     )
     data.body_link_pos_w[:, :, 1] = torch.tensor([.10, -.10, .08, -.08])
+    joint_names = KNEE_JOINTS + HIP_JOINTS
+    if waist:
+        joint_names += ["waist_yaw_joint"]
+        data.joint_pos = torch.cat((data.joint_pos, torch.zeros(n, 1)), dim=-1)
+        data.default_joint_pos = torch.cat((data.default_joint_pos, torch.zeros(n, 1)), dim=-1)
+    data.joint_vel = torch.zeros_like(data.joint_pos)
     asset = SimpleNamespace(
         data=data,
         find_bodies=lambda names, **kwargs: ([body_names.index(name) for name in names], names),
         find_joints=lambda names, **kwargs: (
-            [(KNEE_JOINTS + HIP_JOINTS).index(name) for name in names], names
+            [joint_names.index(name) for name in ([names] if isinstance(names, str) else names)], names
         ),
     )
     sensor = SimpleNamespace(
-        data=SimpleNamespace(current_contact_time=torch.ones(n, 2)),
+        data=SimpleNamespace(current_contact_time=torch.ones(n, 2),
+                             net_forces_w=torch.tensor([[0., 0., 160.], [0., 0., 160.]]).expand(n, -1, -1).clone()),
         find_bodies=lambda names, **kwargs: ([FOOT_NAMES.index(name) for name in names], names),
     )
     command = Manager(
@@ -317,36 +325,65 @@ class ReleaseCenterTests(unittest.TestCase):
         self.assertLess(values[1].item(), -.5)
         torch.testing.assert_close(values[1], values[2])
         data.body_link_pos_w[:, :2, 0] = torch.tensor([.4, -.1])
+        self.warmup(reward)
         torch.testing.assert_close(reward._compute()[0], values)
 
-    def test_recovery_single_support_and_repull_are_not_centered(self):
+    def test_full_window_repull_and_per_environment_reset(self):
         env, reward = self.make_case(3)
         env.command_manager.asset.data.body_link_pos_w[:, :2, 1] -= .12
-        reward.update()
+        for _ in range(39):
+            reward.update()
         self.assertFalse(reward._compute()[1].any())
-        self.warmup(reward)
-        env.scene.sensors["contact_forces"].data.current_contact_time[1, 1] = 0.
+        reward.update()
+        self.assertTrue(reward._compute()[1].all())
         env.command_manager.force_drive.value[2, 0] = -8.
         reward.update()
         values, count = reward.compute()
-        self.assertEqual(count.item(), 1)
+        self.assertEqual(count.item(), 2)
         self.assertLess(values[0].item(), 0.)
-        torch.testing.assert_close(values[1:], torch.zeros(2, 1))
-        self.assertEqual(reward.stand_steps[2].item(), 0.)
+        self.assertEqual(values[2].item(), 0.)
+        self.assertEqual(reward.sample_count[2].item(), 0.)
         reward.reset(torch.tensor([0]))
-        self.assertEqual(reward.stand_steps[0].item(), 0.)
+        self.assertEqual(reward.sample_count[:, 0].tolist(), [0., 40., 0.])
+        env.command_manager.force_drive.value.zero_()
+        env.command_manager.asset.data.body_link_pos_w[:, :2, 1] += .12
+        for _ in range(40):
+            reward.update()
+        torch.testing.assert_close(reward._compute()[0], torch.zeros(3, 1), atol=1e-6, rtol=0.)
 
-    def test_contact_ramp_and_lateral_deadband_allow_small_weight_shifts(self):
+    def test_alternating_support_cancels_but_persistent_bias_cannot_use_contact_gate(self):
         env, reward = self.make_case(3)
         data = env.command_manager.asset.data
-        data.root_com_pos_w[:, 1] = torch.tensor([.03, .12, .12])
-        self.warmup(reward)
-        env.scene.sensors["contact_forces"].data.current_contact_time[1] = .14
-        env.scene.sensors["contact_forces"].data.current_contact_time[2] = .20
+        sensor = env.scene.sensors["contact_forces"].data
+        # Contacts may flicker or remain single support; only mean geometry and
+        # integrated vertical load count, not a double-support contact timer.
+        sensor.current_contact_time.zero_()
+        for i in range(80):
+            sign = 1. if i % 40 < 20 else -1.
+            data.root_com_pos_w[:, 1] = torch.tensor([.10 * sign, .10, -.10])
+            sensor.net_forces_w[:, :, 2] = torch.tensor(
+                [[320., 0.] if sign > 0 else [0., 320.], [300., 20.], [20., 300.]]
+            )
+            reward.update()
         values, active = reward._compute()
         self.assertTrue(active.all())
-        self.assertEqual(values[0].item(), 0.)
-        torch.testing.assert_close(values[1], .5 * values[2])
+        self.assertAlmostEqual(values[0].item(), 0., places=6)
+        self.assertLess(values[1].item(), -.8)
+        torch.testing.assert_close(values[1], values[2])
+
+    def test_load_deadband_and_unsupported_frames_are_finite(self):
+        env, reward = self.make_case(4)
+        sensor = env.scene.sensors["contact_forces"].data
+        sensor.net_forces_w[:, :, 2] = torch.tensor(
+            [[224., 96.], [300., 20.], [0., 0.], [-1., -2.]]
+        )
+        self.warmup(reward)
+        values, _ = reward._compute()
+        self.assertAlmostEqual(values[0].item(), 0., places=6)
+        self.assertLess(values[1].item(), -.3)
+        torch.testing.assert_close(values[2:], torch.zeros(2, 1))
+        self.assertTrue(torch.isfinite(values).all())
+        self.assertEqual(env.extra["release/support_load_active_fraction"].item(), .5)
 
     def test_centering_uses_com_and_is_invariant_to_world_yaw_and_translation(self):
         env, reward = self.make_case()
@@ -363,6 +400,7 @@ class ReleaseCenterTests(unittest.TestCase):
             inverse, data.root_com_pos_w
         ) + shift
         data.root_link_quat_w[:] = MATH["quat_from_yaw"](torch.tensor([1.2]))
+        self.warmup(reward)
         torch.testing.assert_close(reward._compute()[0], values, atol=1e-5, rtol=1e-5)
 
 
@@ -419,6 +457,38 @@ class ReleaseLegBalanceTests(unittest.TestCase):
         torch.testing.assert_close(reward.difference_sum, torch.zeros(2, 2))
 
 
+class WaistYawTests(unittest.TestCase):
+    def test_angle_deadband_signed_rate_and_force_masks(self):
+        env = make_env(6, waist=True)
+        c = env.command_manager
+        c.force_drive.value[:, 0] = torch.tensor([8., -8., 0., 8., -8., 0.])
+        c.is_standing_env[[2, 5]] = True
+        c.asset.data.joint_pos[:, 4] = torch.tensor([.04, .30, -.30, .30, .04, .30])
+        c.asset.data.joint_vel[:, 4] = torch.tensor([0., 2., -2., -2., 2., 2.])
+        c.force_impulse.value[5, 1] = 10.
+        reward = SCOPE["facet_waist_yaw_stability"](env, .75)
+        values, count = reward.compute()
+        self.assertEqual(count.item(), 5)
+        self.assertEqual(values[0].item(), 0.)
+        torch.testing.assert_close(values[1:4], values[1].expand(3, 1))
+        self.assertLess(values[4].item(), 0.)  # fast yaw at zero angle still costs
+        self.assertEqual(values[5].item(), 0.)
+        self.assertGreater(env.extra["waist/yaw_rate_rms_radps"].item(), 1.)
+
+    def test_uses_measured_motion_and_keeps_action_targets_untouched(self):
+        env = make_env(waist=True)
+        data = env.command_manager.asset.data
+        data.joint_pos_target = torch.ones_like(data.joint_pos)
+        targets = data.joint_pos_target.clone()
+        reward = SCOPE["facet_waist_yaw_stability"](env, .75)
+        self.assertEqual(reward._compute()[0].item(), 0.)
+        data.joint_vel[:, 4] = 2.
+        positive = reward._compute()[0]
+        data.joint_vel[:, 4] = -2.
+        torch.testing.assert_close(reward._compute()[0], positive)
+        torch.testing.assert_close(data.joint_pos_target, targets)
+
+
 class StageConfigurationTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("hydra"), "Hydra is not installed")
     def test_hydra_inheritance_instantiates_new_rewards_only_in_stage3(self):
@@ -435,12 +505,12 @@ class StageConfigurationTests(unittest.TestCase):
         self.assertEqual(stage3.input, stage1.input)
         self.assertEqual(stage3.observation, stage1.observation)
         for name in ["facet_knee_extension_margin", "facet_stand_support_center",
-                     "facet_stand_leg_balance"]:
+                     "facet_stand_leg_balance", "facet_waist_yaw_stability"]:
             self.assertNotIn(name, stage1.reward.loco)
             self.assertNotIn(name, stage2.reward.loco)
             cfg = OmegaConf.to_container(stage3.reward.loco[name], resolve=True)
             target = cfg.pop("_target_")
-            reward = SCOPE[target](make_env(2), **cfg)
+            reward = SCOPE[target](make_env(2, waist=True), **cfg)
             reward.update()
             values, _ = reward.compute()
             self.assertEqual(values.shape, (2, 1))

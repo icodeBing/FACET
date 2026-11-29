@@ -255,17 +255,19 @@ class facet_knee_extension_margin(Reward[ImpedanceCommandManager]):
 
 
 class facet_stand_support_center(Reward[ImpedanceCommandManager]):
-    """Soft lateral CoM centering after settling into double support.
+    """Limit sustained lateral bias and unilateral loading after release.
 
-    No fore/aft foot target or equal-load target is imposed. During recovery
-    steps and single support this term is off. Contact duration ramps its
-    strength instead of switching a full posture cost on at touchdown.
+    Signed CoM offsets and vertical impulses are averaged over a balance cycle.
+    Alternating support can cancel; repeatedly lifting one almost unloaded foot
+    cannot disable the cost. No instantaneous double-contact or mirror pose is
+    required, and the force/release transition clears the entire window.
     """
 
     def __init__(
         self, env, weight: float, body_names, settling_time: float = 0.8,
-        contact_time: float = 0.08, contact_ramp_time: float = 0.12,
-        lateral_tolerance: float = 0.04, position_sigma: float = 0.06,
+        averaging_time: float = 0.8, lateral_tolerance: float = 0.04,
+        position_sigma: float = 0.06, load_tolerance: float = 0.40,
+        load_sigma: float = 0.40, load_weight: float = 0.50,
     ):
         super().__init__(env, weight)
         self.asset = self.command_manager.asset
@@ -276,49 +278,126 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         )[0]
         if len(self.foot_ids) != 2 or len(self.contact_ids) != 2:
             raise ValueError("support centering requires ordered left/right feet")
-        if min(settling_time, contact_time, lateral_tolerance) < 0.0:
-            raise ValueError("support centering times and tolerance must be nonnegative")
-        if contact_ramp_time <= 0.0 or position_sigma <= 0.0:
-            raise ValueError("support centering ramp and sigma must be positive")
+        if min(settling_time, lateral_tolerance, load_weight) < 0.0:
+            raise ValueError("support times, tolerance and weight must be nonnegative")
+        if min(averaging_time, position_sigma, load_sigma) <= 0.0:
+            raise ValueError("support averaging time and sigmas must be positive")
+        if not 0.0 <= load_tolerance < 1.0:
+            raise ValueError("load tolerance must lie in [0, 1)")
         self.settling_steps = max(1, math.ceil(settling_time / env.step_dt))
-        self.contact_time = float(contact_time)
-        self.contact_ramp_time = float(contact_ramp_time)
+        self.window = max(1, math.ceil(averaging_time / env.step_dt))
         self.lateral_tolerance = float(lateral_tolerance)
         self.position_sigma = float(position_sigma)
-        self.stand_steps = torch.zeros(self.num_envs, 1, device=self.device)
+        self.load_tolerance = float(load_tolerance)
+        self.load_sigma = float(load_sigma)
+        self.load_weight = float(load_weight)
+        self.history = torch.zeros(self.num_envs, self.window, 3, device=self.device)
+        self.sample_sum = torch.zeros(self.num_envs, 3, device=self.device)
+        self.sample_count = torch.zeros(self.num_envs, 1, device=self.device)
+        self.stand_steps = torch.zeros_like(self.sample_count)
+        self.was_standing = torch.zeros_like(self.sample_count, dtype=torch.bool)
+        self.cursor = 0
 
     def reset(self, env_ids):
+        self.history[env_ids] = 0.0
+        self.sample_sum[env_ids] = 0.0
+        self.sample_count[env_ids] = 0.0
         self.stand_steps[env_ids] = 0.0
+        self.was_standing[env_ids] = False
 
     def update(self):
         standing = self.command_manager.is_standing_env & (
             ~self.command_manager.disturbance_force_active
         )
+        continuing = standing & self.was_standing
+        self.history.mul_(continuing.unsqueeze(-1))
+        self.sample_sum.mul_(continuing)
+        self.sample_count.mul_(continuing)
         self.stand_steps.add_(1.0).mul_(standing).clamp_max_(self.settling_steps)
-
-    def _compute(self):
         midpoint = self.asset.data.body_link_pos_w[:, self.foot_ids].mean(dim=1)
         offset = quat_rotate_inverse(
             yaw_quat(self.asset.data.root_link_quat_w),
             self.asset.data.root_com_pos_w - midpoint,
         )[:, 1:2]
-        contact_age = self.contact_sensor.data.current_contact_time[
-            :, self.contact_ids
-        ].amin(dim=-1, keepdim=True)
-        ramp = ((contact_age - self.contact_time) / self.contact_ramp_time).clamp(0.0, 1.0)
+        # Integrating forces before dividing measures load over the window;
+        # single-support frames and brief unloaded contacts remain meaningful.
+        loads = self.contact_sensor.data.net_forces_w[:, self.contact_ids, 2].clamp_min(0.0)
+        sample = torch.cat((offset, loads), dim=-1) * standing
+        old = self.history[:, self.cursor]
+        self.sample_sum.sub_(old).add_(sample)
+        old.copy_(sample)
+        self.sample_count.add_(standing).clamp_max_(self.window)
+        self.was_standing.copy_(standing)
+        self.cursor = (self.cursor + 1) % self.window
+
+    def _compute(self):
+        mean = self.sample_sum / self.sample_count.clamp_min(1.0)
+        offset = mean[:, :1]
+        total_load = mean[:, 1:].sum(dim=-1, keepdim=True)
+        grounded = total_load > 10.0  # reject unsupported/noise-only load ratios
+        imbalance = (mean[:, 1:2] - mean[:, 2:3]) / total_load.clamp_min(10.0)
+        position_error = (offset.abs() - self.lateral_tolerance).clamp_min(0.0)
+        load_error = (imbalance.abs() - self.load_tolerance).clamp_min(0.0)
+        cost = torch.log1p((position_error / self.position_sigma).square())
+        cost += self.load_weight * torch.log1p((load_error / self.load_sigma).square()) * grounded
         active = (
             self.command_manager.is_standing_env
             & ~self.command_manager.disturbance_force_active
             & (self.stand_steps >= self.settling_steps)
-            & (contact_age > self.contact_time)
+            & (self.sample_count >= self.window)
         )
-        error = (offset.abs() - self.lateral_tolerance).clamp_min(0.0)
-        reward = -torch.log1p((error / self.position_sigma).square()) * ramp
         self.env.extra["release/support_center_active_fraction"] = active.float().mean()
         self.env.extra["release/support_center_error_m"] = (
             (offset.abs() * active).sum() / active.sum().clamp_min(1)
         )
-        return reward, active
+        load_active = active & grounded
+        self.env.extra["release/support_load_active_fraction"] = load_active.float().mean()
+        self.env.extra["release/support_load_imbalance"] = (
+            (imbalance.abs() * load_active).sum() / load_active.sum().clamp_min(1)
+        )
+        return -cost, active
+
+
+class facet_waist_yaw_stability(Reward[ImpedanceCommandManager]):
+    """Softly center and damp relative waist yaw during drive and release.
+
+    Pelvis heading tracking cannot see torso/pelvis counter-rotation. This
+    measured-joint cost leaves a small angle deadband and retains all waist
+    action authority; only independent impulse recovery suppresses it.
+    """
+
+    def __init__(
+        self, env, weight: float, joint_name: str = "waist_yaw_joint",
+        angle_tolerance: float = 0.08, angle_sigma: float = 0.20,
+        rate_sigma: float = 1.0, rate_weight: float = 0.35,
+    ):
+        super().__init__(env, weight)
+        self.asset = self.command_manager.asset
+        self.joint_ids = self.asset.find_joints(joint_name, preserve_order=True)[0]
+        if len(self.joint_ids) != 1:
+            raise ValueError("waist yaw stability requires exactly one joint")
+        if min(angle_sigma, rate_sigma) <= 0.0 or min(angle_tolerance, rate_weight) < 0.0:
+            raise ValueError("waist yaw sigmas must be positive and tolerance/weight nonnegative")
+        self.default = self.asset.data.default_joint_pos[:, self.joint_ids].clone()
+        self.angle_tolerance = float(angle_tolerance)
+        self.angle_sigma = float(angle_sigma)
+        self.rate_sigma = float(rate_sigma)
+        self.rate_weight = float(rate_weight)
+
+    def _compute(self):
+        angle = self.asset.data.joint_pos[:, self.joint_ids] - self.default
+        rate = self.asset.data.joint_vel[:, self.joint_ids]
+        error = (angle.abs() - self.angle_tolerance).clamp_min(0.0)
+        cost = torch.log1p((error / self.angle_sigma).square())
+        cost += self.rate_weight * torch.log1p((rate / self.rate_sigma).square())
+        active = ~self.command_manager.impulse_force_active
+        self.env.extra["waist/yaw_abs_rad"] = (
+            (angle.abs() * active).sum() / active.sum().clamp_min(1)
+        )
+        self.env.extra["waist/yaw_rate_rms_radps"] = (
+            (rate.square() * active).sum() / active.sum().clamp_min(1)
+        ).sqrt()
+        return -cost, active
 
 
 class facet_stand_leg_balance(Reward[ImpedanceCommandManager]):

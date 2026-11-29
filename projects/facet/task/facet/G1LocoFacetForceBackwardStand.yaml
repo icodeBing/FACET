@@ -65,10 +65,14 @@ reward:
       weight: 1.5
       body_names: [left_ankle_roll_link, right_ankle_roll_link]
       settling_time: 0.8
-      contact_time: 0.08
-      contact_ramp_time: 0.12
+      averaging_time: 0.8
       lateral_tolerance: 0.04
       position_sigma: 0.06
+      # 30/70 load sharing over a whole cycle is free; instant single support
+      # remains allowed. Continuous unilateral loading is not a balance step.
+      load_tolerance: 0.40
+      load_sigma: 0.40
+      load_weight: 0.50
     facet_stand_leg_balance:
       _target_: facet_stand_leg_balance
       weight: 1.0
@@ -123,6 +127,18 @@ reward:
       outer_bound: 0.20
       position_sigma: 0.08
     facet_body_pitch_roll_l2: {weight: 16.0, body_name: torso_link}
+
+    # Relative waist yaw is invisible to pelvis yaw tracking. Penalize measured
+    # twisting and speed during both force signs and release, without changing
+    # action scaling, PD gains, joint targets or the checkpoint interface.
+    facet_waist_yaw_stability:
+      _target_: facet_waist_yaw_stability
+      weight: 0.75
+      joint_name: waist_yaw_joint
+      angle_tolerance: 0.08
+      angle_sigma: 0.20
+      rate_sigma: 1.0
+      rate_weight: 0.35
 
     # Re-enable the backward gait terms that Stage 1 intentionally disabled.
     # Forward terms remain inherited from G1LocoFacetForceForward.
