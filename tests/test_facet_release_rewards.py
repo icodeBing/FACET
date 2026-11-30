@@ -303,10 +303,17 @@ class SupportKneeTests(unittest.TestCase):
 
 
 class ReleaseCenterTests(unittest.TestCase):
-    def make_case(self, n=1):
+    def make_case(self, n=1, stage3=False):
         env = make_env(n)
         env.command_manager.is_standing_env[:] = True
-        return env, SCOPE["facet_stand_support_center"](env, 1.5, FOOT_NAMES)
+        if stage3:
+            path = ROOT / "projects/facet/task/facet/G1LocoFacetForceBackwardStand.yaml"
+            cfg = yaml.safe_load(path.read_text())["reward"]["loco"]["facet_stand_support_center"]
+            cfg.pop("_target_")
+            reward = SCOPE["facet_stand_support_center"](env, **cfg)
+        else:
+            reward = SCOPE["facet_stand_support_center"](env, 1.5, FOOT_NAMES)
+        return env, reward
 
     def warmup(self, reward):
         for _ in range(40):
@@ -386,9 +393,10 @@ class ReleaseCenterTests(unittest.TestCase):
         self.assertEqual(env.extra["release/support_load_active_fraction"].item(), .5)
 
     def test_centering_uses_com_and_is_invariant_to_world_yaw_and_translation(self):
-        env, reward = self.make_case()
+        env, reward = self.make_case(stage3=True)
         data = env.command_manager.asset.data
         data.root_com_pos_w[:, 1] = .12
+        data.body_link_pos_w[:, :2, 1] = torch.tensor([.15, -.15])
         self.warmup(reward)
         values = reward._compute()[0]
         inverse = MATH["quat_from_yaw"](torch.tensor([-1.2]))
@@ -402,6 +410,72 @@ class ReleaseCenterTests(unittest.TestCase):
         data.root_link_quat_w[:] = MATH["quat_from_yaw"](torch.tensor([1.2]))
         self.warmup(reward)
         torch.testing.assert_close(reward._compute()[0], values, atol=1e-5, rtol=1e-5)
+
+    def test_stage3_detects_pt1000_bias_and_scores_later_unilateral_support_worse(self):
+        env, reward = self.make_case(4, stage3=True)
+        data = env.command_manager.asset.data
+        sensor = env.scene.sensors["contact_forces"].data
+        # Representative settled states from PT1000 and the final checkpoint;
+        # this calibrates cost strength, not a prediction of training success.
+        gaps = torch.tensor([.20, .2852, .2398, .2852])
+        data.body_link_pos_w[:, 0, 1] = gaps / 2
+        data.body_link_pos_w[:, 1, 1] = -gaps / 2
+        data.root_com_pos_w[:, 1] = torch.tensor([0., .0581, .0748, -.0581])
+        sensor.net_forces_w[:, :, 2] = 320 * torch.tensor(
+            [[.5, .5], [.766, .234], [.919, .081], [.234, .766]]
+        )
+        previous = SCOPE["facet_stand_support_center"](env, 1.5, FOOT_NAMES)
+        self.warmup(previous)
+        self.warmup(reward)
+        old_values, _ = previous.compute()
+        values, count = reward.compute()
+        self.assertEqual(count.item(), 4)
+        self.assertEqual(values[0].item(), 0.)
+        self.assertGreater(old_values[1].item(), -.3)
+        self.assertLess(values[1].item(), -1.)
+        self.assertLess(values[2].item(), values[1].item())
+        torch.testing.assert_close(values[1], values[3])
+
+    def test_stage3_allows_alternating_loads_and_short_wide_balance_step(self):
+        env, reward = self.make_case(3, stage3=True)
+        data = env.command_manager.asset.data
+        sensor = env.scene.sensors["contact_forces"].data
+        for i in range(80):
+            sign = 1. if i % 40 < 20 else -1.
+            # Persistent width costs; an occasional wider corrective step
+            # and alternating single support fit inside the window budget.
+            gaps = torch.tensor([.20, .2852, .32 if i % 40 < 10 else .20])
+            data.body_link_pos_w[:, 0, 1] = gaps / 2
+            data.body_link_pos_w[:, 1, 1] = -gaps / 2
+            data.root_com_pos_w[:, 1] = .10 * sign
+            sensor.net_forces_w[:, :, 2] = torch.tensor(
+                [320., 0.] if sign > 0 else [0., 320.]
+            )
+            reward.update()
+        values, active = reward._compute()
+        self.assertTrue(active.all())
+        torch.testing.assert_close(values[[0, 2]], torch.zeros(2, 1), atol=1e-6, rtol=0.)
+        self.assertLess(values[1].item(), -.4)
+        self.assertAlmostEqual(env.extra["release/support_foot_separation_m"].item(),
+                               (.20 + .2852 + .23) / 3, places=5)
+
+    def test_release_width_history_clears_on_repull_and_individual_reset(self):
+        env, reward = self.make_case(2, stage3=True)
+        c = env.command_manager
+        c.asset.data.body_link_pos_w[:, :2, 1] = torch.tensor([.16, -.16])
+        self.warmup(reward)
+        self.assertTrue((reward.compute()[0] < 0).all())
+        reward.reset(torch.tensor([0]))
+        c.force_drive.value[1, 0] = 8.
+        reward.update()
+        torch.testing.assert_close(reward.compute()[0], torch.zeros(2, 1))
+        self.assertEqual(reward.sample_count[:, 0].tolist(), [1., 0.])
+        c.force_drive.value.zero_()
+        c.asset.data.body_link_pos_w[:, :2, 1] = torch.tensor([.10, -.10])
+        self.warmup(reward)
+        values, count = reward.compute()
+        self.assertEqual(count.item(), 2)
+        torch.testing.assert_close(values, torch.zeros(2, 1), atol=1e-6, rtol=0.)
 
 
 class ReleaseLegBalanceTests(unittest.TestCase):
@@ -458,6 +532,22 @@ class ReleaseLegBalanceTests(unittest.TestCase):
 
 
 class WaistYawTests(unittest.TestCase):
+    def test_stage3_damps_observed_twist_more_but_keeps_small_slow_motion_free(self):
+        env = make_env(3, waist=True)
+        data = env.command_manager.asset.data
+        data.joint_pos[:, 4] = torch.tensor([.04, .21, -.21])
+        data.joint_vel[:, 4] = torch.tensor([0., 1., -1.])
+        path = ROOT / "projects/facet/task/facet/G1LocoFacetForceBackwardStand.yaml"
+        cfg = yaml.safe_load(path.read_text())["reward"]["loco"]["facet_waist_yaw_stability"]
+        cfg.pop("_target_")
+        previous = SCOPE["facet_waist_yaw_stability"](env, .75)
+        reward = SCOPE["facet_waist_yaw_stability"](env, **cfg)
+        old_values, _ = previous.compute()
+        values, _ = reward.compute()
+        self.assertEqual(values[0].item(), 0.)
+        self.assertLess(values[1].item(), 1.5 * old_values[1].item())
+        torch.testing.assert_close(values[1], values[2])
+
     def test_angle_deadband_signed_rate_and_force_masks(self):
         env = make_env(6, waist=True)
         c = env.command_manager

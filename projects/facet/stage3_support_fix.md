@@ -1,5 +1,8 @@
 # Stage 3：腰部 yaw 抑摆与释放支撑修正（1129）
 
+本文保留 1129 修改时的分析与配置快照。当前针对 PT1000 的修正及续训、回放命令见
+[stage3_pt1000_refinement.md](stage3_pt1000_refinement.md)，续训起点已改为 `checkpoint_1000.pt`。
+
 ## 本轮数据结论
 
 比较 `1129_2000.csv` 与 `1127_1600.csv`。两份 CSV 都是单次后向受力的

@@ -257,7 +257,9 @@ class facet_knee_extension_margin(Reward[ImpedanceCommandManager]):
 class facet_stand_support_center(Reward[ImpedanceCommandManager]):
     """Limit sustained lateral bias and unilateral loading after release.
 
-    Signed CoM offsets and vertical impulses are averaged over a balance cycle.
+    Signed CoM offsets, vertical impulses and foot width are averaged over a
+    balance cycle. An optional width cost prevents a wide stance from making
+    a persistent lateral bias cheap, without constraining force-driven steps.
     Alternating support can cancel; repeatedly lifting one almost unloaded foot
     cannot disable the cost. No instantaneous double-contact or mirror pose is
     required, and the force/release transition clears the entire window.
@@ -268,6 +270,8 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         averaging_time: float = 0.8, lateral_tolerance: float = 0.04,
         position_sigma: float = 0.06, load_tolerance: float = 0.40,
         load_sigma: float = 0.40, load_weight: float = 0.50,
+        max_foot_separation: float = 0.24, separation_sigma: float = 0.04,
+        separation_weight: float = 0.0,
     ):
         super().__init__(env, weight)
         self.asset = self.command_manager.asset
@@ -278,10 +282,11 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         )[0]
         if len(self.foot_ids) != 2 or len(self.contact_ids) != 2:
             raise ValueError("support centering requires ordered left/right feet")
-        if min(settling_time, lateral_tolerance, load_weight) < 0.0:
+        if min(settling_time, lateral_tolerance, load_weight, separation_weight) < 0.0:
             raise ValueError("support times, tolerance and weight must be nonnegative")
-        if min(averaging_time, position_sigma, load_sigma) <= 0.0:
-            raise ValueError("support averaging time and sigmas must be positive")
+        if min(averaging_time, position_sigma, load_sigma,
+               max_foot_separation, separation_sigma) <= 0.0:
+            raise ValueError("support averaging time, separation limit and sigmas must be positive")
         if not 0.0 <= load_tolerance < 1.0:
             raise ValueError("load tolerance must lie in [0, 1)")
         self.settling_steps = max(1, math.ceil(settling_time / env.step_dt))
@@ -291,8 +296,11 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         self.load_tolerance = float(load_tolerance)
         self.load_sigma = float(load_sigma)
         self.load_weight = float(load_weight)
-        self.history = torch.zeros(self.num_envs, self.window, 3, device=self.device)
-        self.sample_sum = torch.zeros(self.num_envs, 3, device=self.device)
+        self.max_foot_separation = float(max_foot_separation)
+        self.separation_sigma = float(separation_sigma)
+        self.separation_weight = float(separation_weight)
+        self.history = torch.zeros(self.num_envs, self.window, 4, device=self.device)
+        self.sample_sum = torch.zeros(self.num_envs, 4, device=self.device)
         self.sample_count = torch.zeros(self.num_envs, 1, device=self.device)
         self.stand_steps = torch.zeros_like(self.sample_count)
         self.was_standing = torch.zeros_like(self.sample_count, dtype=torch.bool)
@@ -314,15 +322,18 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         self.sample_sum.mul_(continuing)
         self.sample_count.mul_(continuing)
         self.stand_steps.add_(1.0).mul_(standing).clamp_max_(self.settling_steps)
-        midpoint = self.asset.data.body_link_pos_w[:, self.foot_ids].mean(dim=1)
+        feet = self.asset.data.body_link_pos_w[:, self.foot_ids]
+        midpoint = feet.mean(dim=1)
+        heading = yaw_quat(self.asset.data.root_link_quat_w)
         offset = quat_rotate_inverse(
-            yaw_quat(self.asset.data.root_link_quat_w),
+            heading,
             self.asset.data.root_com_pos_w - midpoint,
         )[:, 1:2]
+        separation = quat_rotate_inverse(heading, feet[:, 0] - feet[:, 1])[:, 1:2].abs()
         # Integrating forces before dividing measures load over the window;
         # single-support frames and brief unloaded contacts remain meaningful.
         loads = self.contact_sensor.data.net_forces_w[:, self.contact_ids, 2].clamp_min(0.0)
-        sample = torch.cat((offset, loads), dim=-1) * standing
+        sample = torch.cat((offset, loads, separation), dim=-1) * standing
         old = self.history[:, self.cursor]
         self.sample_sum.sub_(old).add_(sample)
         old.copy_(sample)
@@ -333,13 +344,20 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
     def _compute(self):
         mean = self.sample_sum / self.sample_count.clamp_min(1.0)
         offset = mean[:, :1]
-        total_load = mean[:, 1:].sum(dim=-1, keepdim=True)
+        total_load = mean[:, 1:3].sum(dim=-1, keepdim=True)
         grounded = total_load > 10.0  # reject unsupported/noise-only load ratios
         imbalance = (mean[:, 1:2] - mean[:, 2:3]) / total_load.clamp_min(10.0)
         position_error = (offset.abs() - self.lateral_tolerance).clamp_min(0.0)
         load_error = (imbalance.abs() - self.load_tolerance).clamp_min(0.0)
         cost = torch.log1p((position_error / self.position_sigma).square())
         cost += self.load_weight * torch.log1p((load_error / self.load_sigma).square()) * grounded
+        # Penalize a sustained wide base, not an isolated balance step. The
+        # existing gait geometry term still handles crossing and minimum width.
+        separation = mean[:, 3:4]
+        separation_error = (separation - self.max_foot_separation).clamp_min(0.0)
+        cost += self.separation_weight * torch.log1p(
+            (separation_error / self.separation_sigma).square()
+        )
         active = (
             self.command_manager.is_standing_env
             & ~self.command_manager.disturbance_force_active
@@ -349,6 +367,9 @@ class facet_stand_support_center(Reward[ImpedanceCommandManager]):
         self.env.extra["release/support_center_active_fraction"] = active.float().mean()
         self.env.extra["release/support_center_error_m"] = (
             (offset.abs() * active).sum() / active.sum().clamp_min(1)
+        )
+        self.env.extra["release/support_foot_separation_m"] = (
+            (separation * active).sum() / active.sum().clamp_min(1)
         )
         load_active = active & grounded
         self.env.extra["release/support_load_active_fraction"] = load_active.float().mean()

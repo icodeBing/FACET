@@ -66,13 +66,19 @@ reward:
       body_names: [left_ankle_roll_link, right_ankle_roll_link]
       settling_time: 0.8
       averaging_time: 0.8
-      lateral_tolerance: 0.04
-      position_sigma: 0.06
-      # 30/70 load sharing over a whole cycle is free; instant single support
-      # remains allowed. Continuous unilateral loading is not a balance step.
-      load_tolerance: 0.40
-      load_sigma: 0.40
-      load_weight: 0.50
+      lateral_tolerance: 0.03
+      position_sigma: 0.04
+      # PT1000 settled at about 77/23 load sharing and 5.8 cm lateral bias.
+      # Allow 35/65 over the whole cycle, but make persistent bias meaningful;
+      # instantaneous single support and alternating balance steps remain free.
+      load_tolerance: 0.30
+      load_sigma: 0.30
+      load_weight: 0.75
+      # PT1000's 28.5 cm stance barely exceeded the gait limit of 28 cm.
+      # Tighten only the release-window mean, leaving force gait width intact.
+      max_foot_separation: 0.24
+      separation_sigma: 0.04
+      separation_weight: 0.50
     facet_stand_leg_balance:
       _target_: facet_stand_leg_balance
       weight: 1.0
@@ -133,12 +139,12 @@ reward:
     # action scaling, PD gains, joint targets or the checkpoint interface.
     facet_waist_yaw_stability:
       _target_: facet_waist_yaw_stability
-      weight: 0.75
+      weight: 1.0
       joint_name: waist_yaw_joint
       angle_tolerance: 0.08
-      angle_sigma: 0.20
-      rate_sigma: 1.0
-      rate_weight: 0.35
+      angle_sigma: 0.18
+      rate_sigma: 0.80
+      rate_weight: 0.50
 
     # Re-enable the backward gait terms that Stage 1 intentionally disabled.
     # Forward terms remain inherited from G1LocoFacetForceForward.
